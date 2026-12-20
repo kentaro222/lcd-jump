@@ -27,7 +27,13 @@ button:disabled{background:var(--ghost);color:var(--muted);border-color:var(--gh
 #retry-button{margin-top:12px;background:transparent;color:var(--ink)}
 #continue-note{max-width:250px;margin-top:20px;font-size:9px;line-height:1.6}
 #final-score{font-size:24px;font-weight:bold;color:var(--ink)}
-#title-player{width:64px;height:64px;margin:0 0 24px;background:transparent}
+#title-player{width:76px;height:76px;margin:0 auto 16px;background:transparent;border-bottom:5px solid var(--ink)}
+h1{font-size:clamp(32px,11vw,48px);letter-spacing:-2px}
+button{min-width:176px;min-height:48px}
+.overlay{background:var(--paper);overflow:auto}
+.eyebrow{font-weight:bold;color:var(--ink)}
+#start-screen p:not(.eyebrow){font-size:13px;color:var(--ink);letter-spacing:1.5px}
+@media(max-height:460px){.overlay{justify-content:safe center;padding:8px}h1,p,button,.eyebrow,#continue-note,#title-player{margin:4px auto}}
 </style>
 </head>
 <body>
@@ -38,9 +44,8 @@ button:disabled{background:var(--ghost);color:var(--muted);border-color:var(--gh
 <p class="eyebrow">LCD POCKET GAME</p>
 <canvas id="title-player" width="64" height="64" aria-hidden="true"></canvas>
 <h1>LCD JUMP</h1>
-<p>PRESS = DIRECTION</p>
-<p>HOLD = POWER</p>
-<p>RELEASE = JUMP</p>
+<p>TAP TO JUMP</p>
+<p>STAY ABOVE THE BOTTOM</p>
 <button id="start-button" disabled>LOADING...</button>
 </div>
 
@@ -48,7 +53,7 @@ button:disabled{background:var(--ghost);color:var(--muted);border-color:var(--gh
 <p class="eyebrow">END OF RUN</p>
 <h1>GAME OVER</h1>
 <p id="final-score">HEIGHT: 000</p>
-<p id="final-time">TIME: 0.00</p>
+
 <p id="best-score">BEST: 000</p>
 <p id="continue-note">CONTINUE = PRACTICE / RECORDS DISABLED</p>
 <button id="continue-button">CONTINUE</button>
@@ -66,11 +71,14 @@ const startButton=document.getElementById("start-button");
 const continueButton=document.getElementById("continue-button");
 const retryButton=document.getElementById("retry-button");
 const finalScore=document.getElementById("final-score");
-const finalTime=document.getElementById("final-time");
+
 const bestScore=document.getElementById("best-score");
 
 const W=360,H=640;
-canvas.width=W; canvas.height=H;
+const resolution=3;
+canvas.width=W*resolution; canvas.height=H*resolution;
+ctx.scale(resolution,resolution);
+const screenYFor=y=>Math.round((y-cameraY)*resolution)/resolution;
 ctx.imageSmoothingEnabled=false;
 
 const spriteSheet=new Image();
@@ -101,26 +109,18 @@ const CONFIG={
     PLAYER_SIZE:48,
     GRAVITY:980,
     MAX_FALL_SPEED:820,
-    MIN_JUMP_VY:200.43289650,
-    MAX_JUMP_VY:555.01657633,
-    MAX_VX:324.31103444,
+    JUMP_SPEED:555.01657633,
     MAX_JUMP_ANGLE:20,
-    MIN_POWER:0.12,
-    AIM_SPEED:0.5832,
-    VERTICAL_CAP_REDUCTION:0.20,
-    VERTICAL_CAP_POWER_START:0.55,
-    VERTICAL_CAP_ANGLE_START:15,
-    VERTICAL_CAP_ANGLE_END:25,
-    CHARGE_TIME:0.85,
-    STEP_FPS:5,
-    METER_W:72,
-    METER_H:7,
+    AIM_SIDE:6,
+    TICK:1/120,
+    TICKS_PER_CELL:7,
+    METER_W:104,
+    METER_H:10,
     METER_MARGIN:8,
-    POWER_GAP:14,
     PLATFORM_H:8,
     LAND_MARGIN_X:21,
     LAND_TOLERANCE:5,
-    CAMERA_LINE:0.44,
+    CAMERA_LINE:0.35,
     WALL_BOUNCE:1.0
 };
 
@@ -134,8 +134,7 @@ addEventListener("resize",resize);
 resize();
 
 let gameState="title";
-let lastTime=0,elapsed=0;
-let playTime=0;
+let lastTime=0,accumulator=0,scrolling=false;
 let cameraY=0;
 let platforms=[];
 let nextPlatformY=0,nextStep=0;
@@ -143,7 +142,7 @@ let highestStep=0;
 
 function loadBest(){
     try{
-        const value=Number(localStorage.getItem("pixelJumpBest")||0);
+        const value=Number(localStorage.getItem("lcdJumpTapBest")||0);
         return Number.isFinite(value)?value:0;
     }catch(err){
         console.warn("High score storage is unavailable.",err);
@@ -153,23 +152,19 @@ function loadBest(){
 
 function saveBest(value){
     try{
-        localStorage.setItem("pixelJumpBest",String(value));
+        localStorage.setItem("lcdJumpTapBest",String(value));
     }catch(err){
         console.warn("Could not save high score.",err);
     }
 }
 
+
 let best=loadBest();
-let bestBeforeRun=best;
 let continueUsed=false;
 let checkpoint=null;
 
-let aimPhase=0;
-let charging=false;
-let charge=0;
-let chargePhase=0;
-let lockedAim=0;
-let directionLocked=false;
+// Integer cursor and direction freeze together during flight.
+let aimCell=0,aimDirection=1,aimTicks=0;
 
 const player={
     x:0,y:0,vx:0,vy:0,
@@ -185,23 +180,14 @@ const rand=(a,b)=>a+Math.random()*(b-a);
 const lerp=(a,b,t)=>a+(b-a)*t;
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
 
-// 難易度は「出発足場のstep」で判定。旧50～70段の別処理は統合。
-// step 0も導入区間として扱う。段階境界・上限をここで調整できる。
 const DIFFICULTY={
-    EASY_END:5, GUARANTEED_END:12, MIXED_END:49, CAP_STEP:130,
-    LAND_CLEARANCE:8, CANDIDATES:64, MIN_LONG_GAP:18
+    LAND_CLEARANCE:4, CANDIDATES:64, MIN_LONG_GAP:18
 };
 let generationTail=[];
 let layoutPlan=[];
 let lastLayoutPattern=-1;
 let lastChallenge=0.5;
 
-function phase(step){
-    if(step<=5) return 1;
-    if(step<=12) return 2;
-    if(step<=49) return 3;
-    return 4;
-}
 
 function prepareDifficulty(){
     layoutPlan=[null,...["high","high","long","high","long","high","long","high","high","long"].map(kind=>({kind}))];
@@ -236,119 +222,63 @@ function layoutAt(n){
             entry.gap=rand(82,90);
             entry.distance=[lerp(110,128,progress),lerp(128,150,progress)];
             entry.widths=(roomy?[106,126]:[74,100]).map(v=>v*narrow);
-            entry.power=1;
+
         }else{
             entry.gap=rand(88,102);
             entry.distance=[lerp(30,62,progress),lerp(52,92,progress)];
             entry.widths=(roomy?[88,110]:[56,78]).map(v=>v*narrow);
-            entry.power=0.94;
+
         }
         if(entry.challenge==="climb"){
-            entry.gap=rand(122,128);entry.distance=[12,48];entry.widths=[48,60];entry.power=1;
+            entry.gap=rand(122,128);entry.distance=[12,48];entry.widths=[48,60];
         }else if(entry.challenge==="extraLong"){
-            entry.gap=rand(40,44);entry.distance=[165,185];entry.widths=[72,92];entry.power=1;
+            entry.gap=rand(40,44);entry.distance=[165,185];entry.widths=[72,92];
         }else if(entry.challenge==="diagonal"){
-            entry.gap=rand(106,112);entry.distance=[104,120];entry.widths=[58,74];entry.power=1;
+            entry.gap=rand(106,112);entry.distance=[104,120];entry.widths=[58,74];
         }
         if(n===1){entry.gap=82;entry.distance=[0,16];entry.widths=[140,152];}
         if(n===2){entry.gap=88;entry.distance=[35,52];entry.widths=[88,100];}
-        // After step 100, only landing widths keep tightening, with a playable lower bound.
-        const lateWidthScale=Math.max(0.45,1-Math.max(0,n-100)*0.0025);
-        entry.widths=entry.widths.map(width=>Math.max(28,width*lateWidthScale));
-        entry.lateWidthScale=lateWidthScale;
+        // Keep the landing window wide enough for adjacent discrete angles.
+        entry.widths=entry.widths.map(width=>Math.max(44,width));
     }
     return entry;
 }
 
-function gapAt(n){return layoutAt(n).gap;}
-function platformSettings(origin){return layoutAt(origin+1);}
-
-// Direction distributes launch strength between up and sideways.
-// One launch speed is split along the selected angle, without directional corrections.
-function jumpVelocity(aim,power){
-    power=clamp(power,CONFIG.MIN_POWER,1);
-    const angle=clamp(aim,-1,1)*CONFIG.MAX_JUMP_ANGLE*Math.PI/180;
-    const speed=lerp(CONFIG.MIN_JUMP_VY,CONFIG.MAX_JUMP_VY,power);
-    return {
-        vx:speed*Math.sin(angle),
-        vy:-speed*Math.cos(angle)
-    };
+function jumpVelocity(cell){
+    const angle=cell*CONFIG.MAX_JUMP_ANGLE*Math.PI/(180*CONFIG.AIM_SIDE);
+    return {vx:CONFIG.JUMP_SPEED*Math.sin(angle),vy:-CONFIG.JUMP_SPEED*Math.cos(angle)};
 }
 
-// updateと同じ半陰的Euler法・落下速度上限・下降時の着地判定。
-// fps変動を含む複数の時間刻みで、共通して安全に着地する速度区間を求める。
-const VALIDATION_DT=[[1/120],[1/60],[1/30],[0.033],[1/120,0.033,1/60]];
-function landingTimes(rise,power,aim=0){
-    const launch=jumpVelocity(aim,power);
-    const times=[];
-    for(const profile of VALIDATION_DT){
-        let bottom=0,vy=launch.vy,time=0;
-        let landed=false;
-        for(let i=0;i<500;i++){
-            const dt=profile[i%profile.length],previous=bottom;
-            vy=Math.min(CONFIG.MAX_FALL_SPEED,vy+CONFIG.GRAVITY*dt);
-            bottom+=vy*dt; time+=dt;
-            if(vy>0&&previous<=-rise+CONFIG.LAND_TOLERANCE&&bottom>=-rise){
-                times.push(time); landed=true; break;
+// Compute direct shots using exactly the same ticks as the live jump.
+function flightOffsets(rise){
+    const offsets=[];
+    for(let cell=-CONFIG.AIM_SIDE;cell<=CONFIG.AIM_SIDE;cell++){
+        let {vx,vy}=jumpVelocity(cell);
+        let y=0,x=0;
+        while(y<=0){
+            vy=Math.min(CONFIG.MAX_FALL_SPEED,vy+CONFIG.GRAVITY*CONFIG.TICK);
+            x+=vx*CONFIG.TICK;
+            const previous=y;
+            y+=vy*CONFIG.TICK;
+            if(vy>0 && previous<=-rise && y>=-rise){
+                offsets.push(x);
+                break;
             }
-            if(vy>0&&bottom>0) break;
         }
-        if(!landed) return null;
     }
-    // 任意の0<dt<=0.033にも対応。半陰的Eulerの追加落下量は
-    // g/2*Σdt² <= g/2*0.033*t。下降時の通過時刻を両包絡線で挟む。
-    // 最後のフレームが通過時刻を跨ぐ分も加え、同じ速度で着地可能にする。
-    const v=-launch.vy;
-    const fastV=v-CONFIG.GRAVITY*0.033/2;
-    const fastDisc=fastV*fastV-2*CONFIG.GRAVITY*rise;
-    if(fastDisc<0) return null;
-    times.push((fastV+Math.sqrt(fastDisc))/CONFIG.GRAVITY,
-        (v+Math.sqrt(v*v-2*CONFIG.GRAVITY*rise))/CONFIG.GRAVITY+0.033);
-    return times;
+    return offsets;
 }
 
 function launchRange(p){
     return [Math.max(player.w/2,p.x+CONFIG.LAND_MARGIN_X-player.w/2),
         Math.min(W-player.w/2,p.x+p.w-CONFIG.LAND_MARGIN_X+player.w/2)];
 }
-// Each aim has its own vertical flight time; never combine independent x/y speeds.
-const flightCache=new Map();
-function flightOptions(rise,power){
-    const key=rise+":"+power;
-    if(flightCache.has(key)) return flightCache.get(key);
-    const options=[];
-    for(let i=-100;i<=100;i++){
-        const aim=i/100;
-        const times=landingTimes(rise,power,aim);
-        if(times) options.push({aim,...jumpVelocity(aim,power),times});
-    }
-    if(flightCache.size>=256) flightCache.delete(flightCache.keys().next().value);
-    flightCache.set(key,options);
-    return options;
-}
-function routeIntervals(from,to,power){
-    const half=player.w/2;
-    const left=Math.max(half,to.x+DIFFICULTY.LAND_CLEARANCE);
-    const right=Math.min(W-half,to.x+to.w-DIFFICULTY.LAND_CLEARANCE);
-    const intervals=[];
-    for(const flight of flightOptions(from.y-to.y,power)){
-        let low=half,high=W-half;
-        for(const t of flight.times){
-            low=Math.max(low,left-flight.vx*t);
-            high=Math.min(high,right-flight.vx*t);
-        }
-        if(low<=high) intervals.push({low,high,flight});
-    }
-    return intervals;
-}
-function routeLaunch(from,to,center,power){
-    return routeIntervals(from,to,power).find(r=>center>=r.low&&center<=r.high)?.flight||null;
-}
-function routeGuaranteed(from,to,power){
-    // Cover the entire departure range, including positions between its endpoints.
+function routeGuaranteed(from,to,offsets){
     const [start,end]=launchRange(from);
+    const left=Math.max(player.w/2,to.x+DIFFICULTY.LAND_CLEARANCE);
+    const right=Math.min(W-player.w/2,to.x+to.w-DIFFICULTY.LAND_CLEARANCE);
     let covered=start;
-    const intervals=routeIntervals(from,to,power).sort((a,b)=>a.low-b.low);
+    const intervals=offsets.map(dx=>({low:left-dx,high:right-dx})).sort((a,b)=>a.low-b.low);
     for(const r of intervals){
         if(r.high<covered) continue;
         if(r.low>covered+1e-8) return false;
@@ -364,16 +294,17 @@ function addPlatform(gapScale=1){
     const n=previous.step+1;
     const settings=layoutAt(n);
     const kind=settings.kind;
-    const maxRise=CONFIG.MAX_JUMP_VY**2/(2*CONFIG.GRAVITY);
+    const maxRise=CONFIG.JUMP_SPEED**2/(2*CONFIG.GRAVITY);
     // Every two-step ascent exceeds even the ideal straight-up MAX jump.
     if(settings.challenge==="extraLong"&&previous.challenge!=="climb"){
-        settings.challenge=null;settings.gap=86;settings.distance=[120,145];settings.widths=[84,104].map(w=>Math.max(28,w*(settings.lateWidthScale||1)));
+        settings.challenge=null;settings.gap=86;settings.distance=[120,145];settings.widths=[84,104];
     }
     const floor=settings.challenge==="extraLong"?40:settings.challenge==="climb"?122:82;
     const minRise=Math.max(floor,twoBack?maxRise+8-(twoBack.y-previous.y):floor);
-    const gap=Math.max(minRise,gapAt(n)*gapScale);
+    const gap=Math.max(minRise,settings.gap*gapScale);
+    const offsets=flightOffsets(gap);
     const y=previous.y-gap;
-    let result=null,bestScore=-Infinity,bestChallenge=lastChallenge,validCandidates=0;
+    let result=null,bestChallenge=lastChallenge;
     const preferLateral=n>=21&&twoBack;
     for(let attempt=0;attempt<=DIFFICULTY.CANDIDATES;attempt++){
         // 細い→近い、遠い→広い、中間も混ぜる。厳しい種類の連続を抑える。
@@ -383,13 +314,12 @@ function addPlatform(gapScale=1){
         let distance=lerp(settings.distance[1],settings.distance[0],challenge);
         if(kind==="long") distance=Math.max(distance,(previous.w+width)/2+DIFFICULTY.MIN_LONG_GAP);
         const pc=previous.x+previous.w/2;
-        const reverseWeave=false;
-        const sign=reverseWeave?-previous.travelDirection:
-            preferLateral&&previous.travelDirection&&Math.random()<0.8?previous.travelDirection:(Math.random()<0.5?-1:1);
+        const sign=preferLateral&&previous.travelDirection&&Math.random()<0.8?
+            previous.travelDirection:(Math.random()<0.5?-1:1);
         // 折り返せる側を選ぶ。clampで距離だけが潰れる配置を避ける。
         const min=14+width/2,max=W-14-width/2;
         let center=pc+sign*distance;
-        if(!reverseWeave&&(center<min||center>max)) center=pc-sign*distance;
+        if((center<min||center>max)) center=pc-sign*distance;
         center=clamp(center,min,max);
         if(attempt===DIFFICULTY.CANDIDATES){
             const fallbackSign=pc-min>max-pc?-1:1;
@@ -410,27 +340,11 @@ function addPlatform(gapScale=1){
             const nextMin=14+nextWidth/2,nextMax=W-14-nextWidth/2;
             if(Math.max(center-nextMin,nextMax-center)<nextDistance+2) continue;
         }
-        const routePower=settings.power;
-        const p={travelDirection:Math.sign(center-pc),id:n,step:n,x:center-width/2,y,w:width,h:CONFIG.PLATFORM_H,kind,routePower,roomy:settings.roomy,challenge:settings.challenge||null};
-        if(!routeGuaranteed(previous,p,routePower)) continue;
-        if(settings.challenge&&routeLaunch(previous,p,pc,0.85)) continue;
-        if(!preferLateral){result=p;bestChallenge=challenge;break;}
-        const [skipLeft,skipRight]=launchRange(twoBack);
-        const skipCenter=twoBack.x+twoBack.w/2;
-        const skipIntervals=routeIntervals(twoBack,p,1);
-        const skipFromCenter=skipIntervals.some(r=>r.low<=skipCenter&&r.high>=skipCenter);
-        let covered=0,edge=skipLeft;
-        for(const interval of skipIntervals.slice().sort((a,b)=>a.low-b.low)){
-            const lo=Math.max(skipLeft,edge,interval.low),hi=Math.min(skipRight,interval.high);
-            if(hi>lo){covered+=hi-lo;edge=hi;}
-        }
-        const skipFraction=covered/Math.max(1,skipRight-skipLeft);
-        const displacement=Math.abs(center-skipCenter);
-        const sameDirection=p.travelDirection===previous.travelDirection;
-        const score=(skipFromCenter?0:100)-skipFraction*40+displacement*0.05+(sameDirection?8:0);
-        if(score>bestScore){result=p;bestScore=score;bestChallenge=challenge;}
-        validCandidates++;
-        if(skipFraction===0||validCandidates>=6) break;
+        const p={travelDirection:Math.sign(center-pc),id:n,step:n,x:center-width/2,y,w:width,h:CONFIG.PLATFORM_H,kind,roomy:settings.roomy,challenge:settings.challenge||null};
+        if(!routeGuaranteed(previous,p,offsets)) continue;
+        result=p;
+        bestChallenge=challenge;
+        break;
     }
     // 検証を通らない候補は公開しない。設定変更時も到達不能を黙って生成しない。
     if(!result){
@@ -439,11 +353,17 @@ function addPlatform(gapScale=1){
         if(settings.challenge){
             settings.challenge=null;settings.gap=92;
             settings.distance=kind==="long"?[120,145]:[30,62];
-            settings.widths=(kind==="long"?[84,104]:[72,100]).map(w=>Math.max(28,w*(settings.lateWidthScale||1)));
-            settings.power=kind==="long"?1:0.94;
+            settings.widths=kind==="long"?[84,104]:[72,100];
             return addPlatform();
         }
-        throw new Error("Unreachable platform settings at step "+n);
+        // A wide recovery step also handles unusually constrained edge layouts.
+        const w=100;
+        const x=previous.x+previous.w/2<W/2?14:W-14-w;
+        result={id:n,step:n,x,y,w,h:CONFIG.PLATFORM_H,kind:"high",travelDirection:0};
+        if(!routeGuaranteed(previous,result,offsets)){
+            result.x=clamp(previous.x+previous.w/2-w/2,14,W-w-14);
+            if(!routeGuaranteed(previous,result,offsets)) throw new Error("Unreachable platform settings at step "+n);
+        }
     }
     lastChallenge=bestChallenge;
     platforms.push(result);
@@ -473,24 +393,19 @@ function startRun(attempt){
     if(!spriteReady) return;
     gameState="playing";
     lastTime=performance.now();
-    elapsed=0;
-    playTime=0;
+    accumulator=0;
+    scrolling=false;
     cameraY=0;
     platforms=[];
     nextPlatformY=0;
     nextStep=0;
     highestStep=0;
-    bestBeforeRun=best;
+
     continueUsed=false;
     checkpoint=null;
-    aimPhase=0;
-    charging=false;
-    charge=0;
-    chargePhase=0;
-    lockedAim=0;
-    directionLocked=false;
-
-    const baseY=560;
+    aimCell=aimTicks=0;
+    aimDirection=1;
+    const baseY=490;
     const base={id:0,step:0,x:65,y:baseY,w:230,h:CONFIG.PLATFORM_H};
     platforms.push(base);
 
@@ -529,60 +444,28 @@ function startRun(attempt){
     scheduleLoop();
 }
 
-function aimValue(){
-    return Math.sin(aimPhase*Math.PI*2);
-}
-
 function press(){
-    if(gameState!=="playing"||!player.grounded||charging) return;
-    lockedAim=aimValue();
-    directionLocked=true;
-
-    if(Math.abs(lockedAim)>0.03){
-        player.facing=lockedAim>0?1:-1;
-    }
-
-    charging=true;
-    charge=0;
-    chargePhase=0;
-}
-
-function release(){
-    if(gameState!=="playing"||!charging) return;
-
-    charging=false;
-    const power=Math.max(CONFIG.MIN_POWER,charge);
-
-    const launch=jumpVelocity(lockedAim,power);
+    if(gameState!=="playing"||!player.grounded) return;
+    const launch=jumpVelocity(aimCell);
     player.vx=launch.vx;
     player.vy=launch.vy;
     player.grounded=false;
     player.currentPlatformId=null;
+    scrolling=true;
 }
 
 function update(dt){
-    elapsed+=dt;
-    if(!continueUsed) playTime+=dt;
-
+    if(scrolling){
+        const speed=Math.min(50,15+5*Math.floor(highestStep/10));
+        cameraY-=speed*dt;
+    }
     if(player.grounded){
-        if(!charging){
-            aimPhase+=CONFIG.AIM_SPEED*dt;
-
-            // AIM中はゲージ方向に合わせて向きを変える。
-            // 中央付近では前の向きを維持してチラつきを防ぐ。
-            const liveAim=aimValue();
-            if(liveAim>0.12){
-                player.facing=1;
-            }else if(liveAim<-0.12){
-                player.facing=-1;
-            }
+        if(++aimTicks>=CONFIG.TICKS_PER_CELL){
+            aimTicks=0;
+            aimCell+=aimDirection;
+            if(Math.abs(aimCell)===CONFIG.AIM_SIDE) aimDirection*=-1;
+            if(aimCell!==0) player.facing=Math.sign(aimCell);
         }
-
-        if(charging){
-            chargePhase+=dt/CONFIG.CHARGE_TIME;
-            charge=1-Math.abs(1-(chargePhase%2));
-        }
-
         const platform=platforms.find(p=>p.id===player.currentPlatformId);
         if(platform) player.y=platform.y-player.h;
     } else {
@@ -627,11 +510,7 @@ function update(dt){
                     player.currentPlatformId=p.id;
                     player.currentStep=p.step;
 
-                    directionLocked=false;
-                    charging=false;
-                    charge=0;
-                    chargePhase=0;
-
+                    if(aimCell!==0) player.facing=Math.sign(aimCell);
                     highestStep=Math.max(highestStep,p.step);
 
                     prunePlatforms();
@@ -651,24 +530,19 @@ function update(dt){
     ensurePlatforms();
     prunePlatforms();
 
-    if(player.grounded&&player.currentPlatformId!==null){
-        const platform=platforms.find(p=>p.id===player.currentPlatformId);
-        if(platform){
-            checkpoint={
-                platform:{...platform},
-                cameraY
-            };
-        }
-    }
-
-    if(player.y-cameraY>H+60){
+    if(player.y+player.h-cameraY>=H){
         endGame();
+        return;
+    }
+    if(player.grounded && checkpoint.platform.id!==player.currentPlatformId){
+        const platform=platforms.find(p=>p.id===player.currentPlatformId);
+        if(platform) checkpoint={platform:{...platform},cameraY,aimCell,aimDirection,aimTicks};
     }
 }
 
 function getPlayerFrame(){
     if(!player.grounded) return FRAME_JUMP;
-    if(charging) return Math.floor(chargePhase*CONFIG.CHARGE_TIME*CONFIG.STEP_FPS)%2;
+
     // During aiming, change pose only when the facing direction changes.
     return player.facing===1?FRAME_IDLE:FRAME_STEP;
 }
@@ -679,7 +553,7 @@ function drawPlayer(){
     const frame=getPlayerFrame();
     const sourceX=frame*FRAME_W;
     const screenX=Math.round(player.x);
-    const screenY=Math.round(player.y-cameraY);
+    const screenY=screenYFor(player.y);
 
     ctx.save();
     ctx.imageSmoothingEnabled=false;
@@ -697,18 +571,19 @@ function drawPlayer(){
 }
 
 function drawPlatform(p){
-    const sy=Math.floor(p.y-cameraY);
+    const sy=screenYFor(p.y);
     if(sy<-20||sy>H+20) return;
 
     ctx.fillStyle=LCD.ink;
     ctx.fillRect(Math.floor(p.x),sy,Math.floor(p.w),p.h);
+    ctx.fillStyle=LCD.paper;
+    ctx.fillRect(Math.floor(p.x+p.w/2)-1,sy,2,3);
 }
 
 function drawMeter(){
     if(!player.grounded) return;
 
     const playerCenter=player.x+player.w/2;
-    const playerScreenY=player.y-cameraY;
     const half=CONFIG.METER_W/2;
 
     const centerX=clamp(
@@ -717,58 +592,19 @@ function drawMeter(){
         W-CONFIG.METER_MARGIN-half
     );
 
-    const meterY=Math.max(76,playerScreenY-32);
-
-    const plateHeight=charging?35:20;
-
+    const meterY=screenYFor(player.y)-16;
+    const count=2*CONFIG.AIM_SIDE+1;
+    const width=CONFIG.METER_W/count;
+    const left=Math.round(centerX-half);
     ctx.fillStyle=LCD.paper;
-    ctx.fillRect(
-        Math.floor(centerX-half-5),
-        Math.floor(meterY-6),
-        CONFIG.METER_W+10,
-        plateHeight
-    );
-
-    ctx.strokeStyle=LCD.ink;
-    ctx.lineWidth=2;
-    ctx.strokeRect(
-        Math.floor(centerX-half),
-        Math.floor(meterY),
-        CONFIG.METER_W,
-        CONFIG.METER_H
-    );
-
-    // A discrete LCD cursor: 13 cells include an exact center position.
-    const aim=charging?lockedAim:aimValue();
-    const directionCells=13;
-    const selected=Math.round((aim*0.5+0.5)*(directionCells-1));
-    const cellWidth=CONFIG.METER_W/directionCells;
-    for(let i=0;i<directionCells;i++){
-        const x1=Math.floor(centerX-half+i*cellWidth+1);
-        const x2=Math.floor(centerX-half+(i+1)*cellWidth-1);
-        ctx.fillStyle=i===selected?LCD.ink:LCD.ghost;
-        ctx.fillRect(x1,Math.floor(meterY+2),Math.max(1,x2-x1),CONFIG.METER_H-4);
+    ctx.fillRect(left-3,meterY-3,CONFIG.METER_W+6,CONFIG.METER_H+10);
+    for(let i=0;i<count;i++){
+        const active=i===aimCell+CONFIG.AIM_SIDE;
+        ctx.fillStyle=active?LCD.ink:"#B9B9AF";
+        ctx.fillRect(left+i*width+1,meterY+(active?0:2),width-2,active?10:6);
     }
-    // Center mark sits below the bar so it cannot look like a second cursor.
     ctx.fillStyle=LCD.ink;
-    ctx.fillRect(Math.floor(centerX-1),Math.floor(meterY+9),2,2);
-
-    if(charging){
-        const powerY=meterY+CONFIG.POWER_GAP;
-
-        ctx.strokeRect(
-            Math.floor(centerX-half),
-            Math.floor(powerY),
-            CONFIG.METER_W,
-            CONFIG.METER_H
-        );
-
-        const count=12,gap=2,cell=CONFIG.METER_W/count;
-        for(let i=0;i<count;i++){
-            ctx.fillStyle=charge>=(i+1)/count?LCD.ink:LCD.ghost;
-            ctx.fillRect(Math.floor(centerX-half+i*cell+1),Math.floor(powerY+2),cell-gap,CONFIG.METER_H-4);
-        }
-    }
+    ctx.fillRect(left+half-1,meterY+11,2,3);
 }
 
 // Seven-segment score display with subtle unlit segments.
@@ -804,18 +640,21 @@ function draw(){
     ctx.fillRect(0,0,W,64);
     ctx.fillStyle=LCD.ghost;
     ctx.fillRect(12,63,W-24,1);
-    ctx.font="bold 9px Courier New";
+    ctx.font="bold 11px Courier New";
     ctx.textAlign="left";
     ctx.fillStyle=LCD.muted;
-    ctx.fillText("HEIGHT",12,18);
-    ctx.fillText("TIME",116,18);
-    drawDigits(String(highestStep).padStart(3,"0"),12,25,1.5);
-    drawDigits(playTime.toFixed(2),116,25,1);
-    if(continueUsed){
-        ctx.textAlign="right";
-        ctx.fillStyle=LCD.muted;
-        ctx.fillText("PRACTICE",W-12,18);
-        ctx.textAlign="left";
+    ctx.fillText("HEIGHT",14,17);
+    ctx.textAlign="right";
+    ctx.fillText(continueUsed?"PRACTICE":"BEST",W-14,17);
+    ctx.textAlign="left";
+    drawDigits(String(highestStep).padStart(3,"0"),14,24,1.5);
+    const record=String(continueUsed?best:Math.max(best,highestStep)).padStart(3,"0");
+    drawDigits(record,W-10-record.length*24,24,1.5);
+    // Edge markings leave the playfield clear near the bottom.
+    ctx.fillStyle=player.y+player.h-cameraY>H-110?LCD.ink:LCD.ghost;
+    for(let y=H-96;y<H;y+=12){
+        ctx.fillRect(2,y,5,6);
+        ctx.fillRect(W-7,y,5,6);
     }
     // A faint one-pixel frame marks the physical wall boundaries.
     ctx.save();
@@ -846,14 +685,12 @@ function scheduleLoop(){
 function loop(now){
     if(gameState!=="playing") return;
 
-    const dt=Math.min(
-        0.033,
-        Math.max(0,(now-lastTime)/1000)
-    );
-
+    accumulator+=Math.min(0.1,Math.max(0,(now-lastTime)/1000));
     lastTime=now;
-
-    update(dt);
+    while(accumulator>=CONFIG.TICK && gameState==="playing"){
+        update(CONFIG.TICK);
+        accumulator-=CONFIG.TICK;
+    }
     draw();
 
     if(gameState==="playing"){
@@ -864,14 +701,7 @@ function loop(now){
 function continueGame(){
     if(gameState!=="gameover"||!checkpoint) return;
 
-    // CONTINUEを選んだ時点で、このラン全体をテスト扱いにする。
-    // 直前のGAME OVERで一時的にBESTを更新していても開始前の値へ戻す。
     continueUsed=true;
-    if(best!==bestBeforeRun){
-        best=bestBeforeRun;
-        saveBest(best);
-    }
-
     const saved=checkpoint.platform;
     let platform=platforms.find(p=>p.id===saved.id);
     if(!platform){
@@ -891,14 +721,12 @@ function continueGame(){
     player.currentPlatformId=platform.id;
     player.currentStep=platform.step;
 
-    cameraY=checkpoint.cameraY;
-    aimPhase=0;
-    charging=false;
-    charge=0;
-    chargePhase=0;
-    lockedAim=0;
-    directionLocked=false;
-
+    cameraY=Math.max(checkpoint.cameraY,platform.y-490);
+    scrolling=false;
+    accumulator=0;
+    aimCell=checkpoint.aimCell??0;
+    aimDirection=checkpoint.aimDirection??1;
+    aimTicks=checkpoint.aimTicks??0;
     gameState="playing";
     lastTime=performance.now();
     gameOverScreen.classList.add("hidden");
@@ -910,7 +738,7 @@ function endGame(){
     if(gameState!=="playing") return;
 
     gameState="gameover";
-    charging=false;
+
 
     if(!continueUsed&&highestStep>best){
         best=highestStep;
@@ -918,33 +746,20 @@ function endGame(){
     }
 
     finalScore.textContent="HEIGHT: "+String(highestStep).padStart(3,"0")+(continueUsed?" (PRACTICE)":"");
-    finalTime.textContent=continueUsed
-        ?"TIME: --"
-        :"TIME: "+playTime.toFixed(2);
+
     bestScore.textContent="BEST: "+String(best).padStart(3,"0");
 
     continueButton.disabled=!checkpoint;
     gameOverScreen.classList.remove("hidden");
 }
 
-canvas.addEventListener("pointerdown",e=>{
+document.getElementById("game-wrap").addEventListener("pointerdown",e=>{
+    if(!e.isPrimary||e.button!==0||gameState!=="playing") return;
     e.preventDefault();
-    canvas.setPointerCapture?.(e.pointerId);
     press();
 });
-
-canvas.addEventListener("pointerup",e=>{
-    e.preventDefault();
-    release();
-});
-
-canvas.addEventListener("pointercancel",e=>{
-    e.preventDefault();
-    release();
-});
-
 window.addEventListener("keydown",e=>{
-    if(e.code==="Space"&&!e.repeat){
+    if(e.code==="Space"&&gameState==="playing"&&!e.repeat){
         e.preventDefault();
         press();
     }else if(e.code==="KeyC"&&!e.repeat&&gameState==="gameover"){
@@ -953,12 +768,7 @@ window.addEventListener("keydown",e=>{
     }
 });
 
-window.addEventListener("keyup",e=>{
-    if(e.code==="Space"){
-        e.preventDefault();
-        release();
-    }
-});
+
 
 // タブ切替・画面ロックなどから復帰した直後に巨大なdtを入れない。
 document.addEventListener("visibilitychange",()=>{
