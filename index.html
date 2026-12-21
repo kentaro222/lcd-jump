@@ -24,8 +24,9 @@ button{margin-top:26px;padding:13px 28px;border:2px solid var(--ink);background:
 button:active{transform:translateY(2px)}
 button:focus-visible{outline:2px dashed var(--ink);outline-offset:5px}
 button:disabled{background:var(--ghost);color:var(--muted);border-color:var(--ghost)}
-#retry-button{margin-top:12px;background:transparent;color:var(--ink)}
-#continue-note{max-width:250px;margin-top:20px;font-size:9px;line-height:1.6}
+#records,#best-score{font-size:11px;line-height:1.8;color:var(--ink);white-space:pre-line}
+#records{margin-top:20px}
+#final-height{font-weight:bold;color:var(--ink);margin-bottom:18px}
 #final-score{font-size:24px;font-weight:bold;color:var(--ink)}
 #title-player{width:76px;height:76px;margin:0 auto 16px;background:transparent;border-bottom:5px solid var(--ink)}
 h1{font-size:clamp(32px,11vw,48px);letter-spacing:-2px}
@@ -33,7 +34,7 @@ button{min-width:176px;min-height:48px}
 .overlay{background:var(--paper);overflow:auto}
 .eyebrow{font-weight:bold;color:var(--ink)}
 #start-screen p:not(.eyebrow){font-size:13px;color:var(--ink);letter-spacing:1.5px}
-@media(max-height:460px){.overlay{justify-content:safe center;padding:8px}h1,p,button,.eyebrow,#continue-note,#title-player{margin:4px auto}}
+@media(max-height:460px){.overlay{justify-content:safe center;padding:8px}h1,p,button,.eyebrow,#records,#title-player{margin:4px auto}}
 </style>
 </head>
 <body>
@@ -45,18 +46,17 @@ button{min-width:176px;min-height:48px}
 <canvas id="title-player" width="64" height="64" aria-hidden="true"></canvas>
 <h1>LCD JUMP</h1>
 <p>TAP TO JUMP</p>
-<p>STAY ABOVE THE BOTTOM</p>
+<p>AIM FOR THE CENTER</p>
+<p id="records"></p>
 <button id="start-button" disabled>LOADING...</button>
 </div>
 
 <div id="game-over-screen" class="overlay hidden">
 <p class="eyebrow">END OF RUN</p>
 <h1>GAME OVER</h1>
-<p id="final-score">HEIGHT: 000</p>
-
-<p id="best-score">BEST: 000</p>
-<p id="continue-note">CONTINUE = PRACTICE / RECORDS DISABLED</p>
-<button id="continue-button">CONTINUE</button>
+<p id="final-score"></p>
+<p id="final-height"></p>
+<p id="best-score"></p>
 <button id="retry-button">RETRY</button>
 </div>
 </div>
@@ -68,7 +68,7 @@ const ctx=canvas.getContext("2d");
 const startScreen=document.getElementById("start-screen");
 const gameOverScreen=document.getElementById("game-over-screen");
 const startButton=document.getElementById("start-button");
-const continueButton=document.getElementById("continue-button");
+
 const retryButton=document.getElementById("retry-button");
 const finalScore=document.getElementById("final-score");
 
@@ -140,9 +140,9 @@ let platforms=[];
 let nextPlatformY=0,nextStep=0;
 let highestStep=0;
 
-function loadBest(){
+function loadBest(key){
     try{
-        const value=Number(localStorage.getItem("lcdJumpTapBest")||0);
+        const value=Number(localStorage.getItem(key)||0);
         return Number.isFinite(value)?value:0;
     }catch(err){
         console.warn("High score storage is unavailable.",err);
@@ -150,18 +150,46 @@ function loadBest(){
     }
 }
 
-function saveBest(value){
+function saveBest(key,value){
     try{
-        localStorage.setItem("lcdJumpTapBest",String(value));
+        localStorage.setItem(key,String(value));
     }catch(err){
         console.warn("Could not save high score.",err);
     }
 }
 
 
-let best=loadBest();
-let continueUsed=false;
-let checkpoint=null;
+const HEIGHT_KEY="lcdJumpTapBest",SCORE_KEY="lcdJumpTapScore";
+let best=loadBest(HEIGHT_KEY),bestPoints=loadBest(SCORE_KEY);
+let score=0,resting=false,feedback=null;
+const digits=(value,size=3)=>String(value).padStart(size,"0");
+function records(){
+    return "BEST SCORE  "+digits(bestPoints,5)+"\nBEST HEIGHT  "+digits(best);
+}
+document.getElementById("records").textContent=records();
+
+function landingGrade(distance){
+    if(distance<=3) return {points:50,label:"PERFECT!!!"};
+    if(distance<=7) return {points:30,label:"GREAT!!"};
+    if(distance<=14) return {points:20,label:"NICE!"};
+    return {points:10,label:""};
+}
+
+function onLanding(p){
+    if(p.step<=highestStep) return;
+    highestStep=p.step;
+    if(p.rest){
+        score+=100;
+        resting=true;
+        scrolling=false;
+        feedback=null;
+        return;
+    }
+    const center=player.x+player.w/2;
+    const grade=landingGrade(Math.abs(center-p.x-p.w/2));
+    score+=grade.points;
+    feedback=grade.label?{...grade,x:center,y:p.y,age:0}:null;
+}
 
 // Integer cursor and direction freeze together during flight.
 let aimCell=0,aimDirection=1,aimTicks=0;
@@ -293,6 +321,17 @@ function addPlatform(gapScale=1){
     const twoBack=generationTail[generationTail.length-2];
     const n=previous.step+1;
     const settings=layoutAt(n);
+    if(n%50===0 || previous.rest){
+        // A central exit can be reached even from either end of the rest platform.
+        const rest=n%50===0;
+        const gap=Math.max(90,twoBack?166-(twoBack.y-previous.y):90);
+        const w=rest?W:112;
+        const p={id:n,step:n,x:(W-w)/2,y:previous.y-gap,w,h:rest?14:CONFIG.PLATFORM_H,
+            kind:rest?"rest":"high",rest,travelDirection:0};
+        if(!routeGuaranteed(previous,p,flightOffsets(gap))) throw new Error("Unreachable rest at step "+n);
+        publishPlatform(p);
+        return;
+    }
     const kind=settings.kind;
     const maxRise=CONFIG.JUMP_SPEED**2/(2*CONFIG.GRAVITY);
     // Every two-step ascent exceeds even the ideal straight-up MAX jump.
@@ -334,7 +373,7 @@ function addPlatform(gapScale=1){
         if(kind==="long"&&(Math.abs(center-pc)<settings.distance[0]-1e-8||Math.abs(center-pc)-(previous.w+width)/2<DIFFICULTY.MIN_LONG_GAP-1e-8)) continue;
         if(kind==="high"&&Math.abs(center-pc)<settings.distance[0]-1e-8) continue;
         const nextSettings=layoutAt(n+1);
-        if(nextSettings.kind==="long"){
+        if((n+1)%50!==0 && nextSettings.kind==="long"){
             const nextWidth=nextSettings.widths[0];
             const nextDistance=Math.max(nextSettings.distance[0],(width+nextWidth)/2+DIFFICULTY.MIN_LONG_GAP);
             const nextMin=14+nextWidth/2,nextMax=W-14-nextWidth/2;
@@ -366,10 +405,15 @@ function addPlatform(gapScale=1){
         }
     }
     lastChallenge=bestChallenge;
+    publishPlatform(result);
+}
+
+function publishPlatform(result){
     platforms.push(result);
     generationTail.push(result);
     generationTail=generationTail.slice(-2);
-    nextStep=n; nextPlatformY=y;
+    nextStep=result.step;
+    nextPlatformY=result.y;
 }
 
 function ensurePlatforms(){
@@ -401,8 +445,9 @@ function startRun(attempt){
     nextStep=0;
     highestStep=0;
 
-    continueUsed=false;
-    checkpoint=null;
+    score=0;
+    resting=false;
+    feedback=null;
     aimCell=aimTicks=0;
     aimDirection=1;
     const baseY=490;
@@ -418,10 +463,6 @@ function startRun(attempt){
     player.currentStep=0;
     player.facing=1;
 
-    checkpoint={
-        platform:{...base},
-        cameraY:0
-    };
 
     generationTail=[base];
     prepareDifficulty();
@@ -451,11 +492,17 @@ function press(){
     player.vy=launch.vy;
     player.grounded=false;
     player.currentPlatformId=null;
+    resting=false;
     scrolling=true;
 }
 
 function update(dt){
-    if(scrolling){
+    if(feedback && (feedback.age+=dt)>=0.55) feedback=null;
+    if(resting){
+        const target=player.y+player.h-H*0.55;
+        const delta=target-cameraY;
+        cameraY=Math.abs(delta)<0.1?target:cameraY+delta*(1-Math.exp(-10*dt));
+    }else if(scrolling){
         const speed=Math.min(50,15+5*Math.floor(highestStep/10));
         cameraY-=speed*dt;
     }
@@ -511,7 +558,7 @@ function update(dt){
                     player.currentStep=p.step;
 
                     if(aimCell!==0) player.facing=Math.sign(aimCell);
-                    highestStep=Math.max(highestStep,p.step);
+                    onLanding(p);
 
                     prunePlatforms();
                     break;
@@ -534,10 +581,7 @@ function update(dt){
         endGame();
         return;
     }
-    if(player.grounded && checkpoint.platform.id!==player.currentPlatformId){
-        const platform=platforms.find(p=>p.id===player.currentPlatformId);
-        if(platform) checkpoint={platform:{...platform},cameraY,aimCell,aimDirection,aimTicks};
-    }
+
 }
 
 function getPlayerFrame(){
@@ -577,7 +621,11 @@ function drawPlatform(p){
     ctx.fillStyle=LCD.ink;
     ctx.fillRect(Math.floor(p.x),sy,Math.floor(p.w),p.h);
     ctx.fillStyle=LCD.paper;
-    ctx.fillRect(Math.floor(p.x+p.w/2)-1,sy,2,3);
+    if(p.rest){
+        for(let x=4;x<W;x+=12) ctx.fillRect(x,sy+5,6,4);
+    }else{
+        ctx.fillRect(Math.floor(p.x+p.w/2)-1,sy,2,3);
+    }
 }
 
 function drawMeter(){
@@ -624,6 +672,42 @@ function drawDigits(value,x,y,scale){
     ctx.restore();
 }
 
+function drawFeedback(){
+    if(!resting && !feedback) return;
+    ctx.save();
+    ctx.textAlign="center";
+    if(resting){
+        const y=screenYFor(player.y+player.h)+30;
+        ctx.fillStyle=LCD.paper;
+        ctx.fillRect(54,y-6,252,57);
+        ctx.fillStyle=LCD.ink;
+        ctx.font="bold 22px monospace";
+        ctx.fillText(highestStep+" CLEAR!  +100",W/2,y+16);
+        ctx.font="bold 12px monospace";
+        ctx.fillText("REST  /  TAP TO JUMP",W/2,y+38);
+    }else{
+        const {age,x,y,label,points}=feedback;
+        const cx=clamp(x,78,W-78);
+        const sy=clamp(screenYFor(y)+29-age*25,90,H-16);
+        const invert=points===50 || (points===30 && age<0.1);
+        ctx.globalAlpha=Math.min(1,(0.55-age)*8);
+        ctx.fillStyle=invert?LCD.ink:LCD.paper;
+        ctx.fillRect(cx-75,sy-12,150,24);
+        ctx.fillStyle=invert?LCD.paper:LCD.ink;
+        ctx.font=(points===20?"":"bold ")+"14px monospace";
+        if(points===50){
+            const star=[4,4,31,14,14,17];
+            star.forEach((row,j)=>{
+                for(let i=0;i<5;i++){
+                    if(row&(1<<i)) ctx.fillRect(cx-69+i*2,sy-6+j*2,2,2);
+                }
+            });
+        }
+        ctx.fillText(label+" +"+points,cx+(points===50?7:0),sy+5);
+    }
+    ctx.restore();
+}
+
 function draw(){
     ctx.fillStyle=LCD.paper;
     ctx.fillRect(0,0,W,H);
@@ -635,7 +719,7 @@ function draw(){
     drawMeter();
     // Foreground character is drawn after all platforms and world meters.
     drawPlayer();
-
+    drawFeedback();
     ctx.fillStyle=LCD.paper;
     ctx.fillRect(0,0,W,64);
     ctx.fillStyle=LCD.ghost;
@@ -645,11 +729,12 @@ function draw(){
     ctx.fillStyle=LCD.muted;
     ctx.fillText("HEIGHT",14,17);
     ctx.textAlign="right";
-    ctx.fillText(continueUsed?"PRACTICE":"BEST",W-14,17);
+    ctx.fillText("SCORE",W-14,17);
     ctx.textAlign="left";
     drawDigits(String(highestStep).padStart(3,"0"),14,24,1.5);
-    const record=String(continueUsed?best:Math.max(best,highestStep)).padStart(3,"0");
-    drawDigits(record,W-10-record.length*24,24,1.5);
+    const points=digits(score,5);
+    const scale=Math.min(1.5,156/(16*points.length));
+    drawDigits(points,W-10-points.length*16*scale,24,scale);
     // Edge markings leave the playfield clear near the bottom.
     ctx.fillStyle=player.y+player.h-cameraY>H-110?LCD.ink:LCD.ghost;
     for(let y=H-96;y<H;y+=12){
@@ -698,58 +783,23 @@ function loop(now){
     }
 }
 
-function continueGame(){
-    if(gameState!=="gameover"||!checkpoint) return;
-
-    continueUsed=true;
-    const saved=checkpoint.platform;
-    let platform=platforms.find(p=>p.id===saved.id);
-    if(!platform){
-        platform={...saved};
-        platforms.push(platform);
-    }
-
-    player.x=clamp(
-        platform.x+platform.w/2-player.w/2,
-        0,
-        W-player.w
-    );
-    player.y=platform.y-player.h;
-    player.vx=0;
-    player.vy=0;
-    player.grounded=true;
-    player.currentPlatformId=platform.id;
-    player.currentStep=platform.step;
-
-    cameraY=Math.max(checkpoint.cameraY,platform.y-490);
-    scrolling=false;
-    accumulator=0;
-    aimCell=checkpoint.aimCell??0;
-    aimDirection=checkpoint.aimDirection??1;
-    aimTicks=checkpoint.aimTicks??0;
-    gameState="playing";
-    lastTime=performance.now();
-    gameOverScreen.classList.add("hidden");
-    draw();
-    scheduleLoop();
-}
 
 function endGame(){
     if(gameState!=="playing") return;
 
     gameState="gameover";
 
-
-    if(!continueUsed&&highestStep>best){
+    if(highestStep>best){
         best=highestStep;
-        saveBest(best);
+        saveBest(HEIGHT_KEY,best);
     }
-
-    finalScore.textContent="HEIGHT: "+String(highestStep).padStart(3,"0")+(continueUsed?" (PRACTICE)":"");
-
-    bestScore.textContent="BEST: "+String(best).padStart(3,"0");
-
-    continueButton.disabled=!checkpoint;
+    if(score>bestPoints){
+        bestPoints=score;
+        saveBest(SCORE_KEY,bestPoints);
+    }
+    finalScore.textContent="SCORE  "+digits(score,5);
+    document.getElementById("final-height").textContent="HEIGHT  "+digits(highestStep);
+    bestScore.textContent=records();
     gameOverScreen.classList.remove("hidden");
 }
 
@@ -762,9 +812,7 @@ window.addEventListener("keydown",e=>{
     if(e.code==="Space"&&gameState==="playing"&&!e.repeat){
         e.preventDefault();
         press();
-    }else if(e.code==="KeyC"&&!e.repeat&&gameState==="gameover"){
-        e.preventDefault();
-        continueGame();
+
     }
 });
 
@@ -787,7 +835,7 @@ window.addEventListener("pageshow",()=>{
 canvas.addEventListener("contextmenu",e=>e.preventDefault());
 
 startButton.addEventListener("click",resetGame);
-continueButton.addEventListener("click",continueGame);
+
 retryButton.addEventListener("click",resetGame);
 
 ctx.fillStyle=LCD.paper;

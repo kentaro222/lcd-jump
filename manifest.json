@@ -2,7 +2,7 @@
   "id": "./",
   "name": "LCD JUMP",
   "short_name": "LCD JUMP",
-  "description": "長押しでパワーをためてジャンプする、レトロなピクセルゲーム。",
+  "description": "タップで足場を跳び移るLCD風のジャンプゲーム。中央着地で高得点を狙い、50段ごとにひと休み。",
   "lang": "ja",
   "start_url": "./",
   "scope": "./",
@@ -22,5 +22,6 @@
       "type": "image/png",
       "purpose": "any maskable"
     }
-  ]
+  ],
+  "orientation": "portrait"
 }
