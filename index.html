@@ -169,9 +169,8 @@ function records(){
 document.getElementById("records").textContent=records();
 
 function landingGrade(distance){
-    if(distance<=3) return {points:50,label:"PERFECT!!!"};
-    if(distance<=7) return {points:30,label:"GREAT!!"};
-    if(distance<=14) return {points:20,label:"NICE!"};
+    if(distance<=5) return {points:30,label:"PERFECT!!",perfect:true};
+    if(distance<=15) return {points:20,label:"NICE!"};
     return {points:10,label:""};
 }
 
@@ -686,16 +685,15 @@ function drawFeedback(){
         ctx.font="bold 12px monospace";
         ctx.fillText("REST  /  TAP TO JUMP",W/2,y+38);
     }else{
-        const {age,x,y,label,points}=feedback;
+        const {age,x,y,label,points,perfect}=feedback;
         const cx=clamp(x,78,W-78);
         const sy=clamp(screenYFor(y)+29-age*25,90,H-16);
-        const invert=points===50 || (points===30 && age<0.1);
         ctx.globalAlpha=Math.min(1,(0.55-age)*8);
-        ctx.fillStyle=invert?LCD.ink:LCD.paper;
+        ctx.fillStyle=perfect?LCD.ink:LCD.paper;
         ctx.fillRect(cx-75,sy-12,150,24);
-        ctx.fillStyle=invert?LCD.paper:LCD.ink;
-        ctx.font=(points===20?"":"bold ")+"14px monospace";
-        if(points===50){
+        ctx.fillStyle=perfect?LCD.paper:LCD.ink;
+        ctx.font=(perfect?"bold ":"")+"14px monospace";
+        if(perfect){
             const star=[4,4,31,14,14,17];
             star.forEach((row,j)=>{
                 for(let i=0;i<5;i++){
@@ -703,7 +701,7 @@ function drawFeedback(){
                 }
             });
         }
-        ctx.fillText(label+" +"+points,cx+(points===50?7:0),sy+5);
+        ctx.fillText(label+" +"+points,cx+(perfect?7:0),sy+5);
     }
     ctx.restore();
 }
